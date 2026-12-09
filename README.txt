@@ -89,7 +89,8 @@ Arranging the tool boxes
     program. View > Reset tool layout puts everything back as it was.
 
 This section and sections 3 to 10 describe inkle weaving. In tablet weaving
-the grid, tool boxes and preview change; see section 13.
+the grid, tool boxes and preview change, and the tool boxes are arranged
+differently; see section 13.
 
 
 3. WARP THREADS
@@ -304,8 +305,10 @@ What counts as one step:
     S and Z, and every change to the turning sequence (cells, repeat counts,
     adding or deleting blocks, flips, and the bulk buttons).
 
-Not undone: palette changes, zoom, rotation, and the repeat-row selection.
-These don't change the pattern itself.
+Not undone: palette changes, zoom, rotation, the repeat-row selection, and
+(in tablet weaving) checking rows off and highlighting. These don't change
+the pattern itself. Undoing a pattern change leaves your checks and
+highlights as they are.
 
 Making a new change after undoing clears the redo history. Opening a file,
 or switching between inkle and tablet weaving, clears all undo history.
@@ -323,7 +326,9 @@ Patterns are saved as .inkl files. Use the File menu:
 A saved inkle pattern includes the number of threads, every thread's color,
 all pick-ups, and the selected repeat rows. A saved tablet pattern includes
 the number of tablets, the color in every hole, each tablet's S/Z threading,
-and the whole turning sequence, including flips. Opening a file switches to
+and the whole turning sequence, including flips, the rows you've checked off
+and your highlights. (Files saved by earlier versions of the program open
+with nothing checked or highlighted.) Opening a file switches to
 the right type of weaving by itself. The current file's name appears in the
 window title.
 
@@ -352,6 +357,26 @@ Starting a tablet pattern
 
 In tablet mode, the Tool and Repeat preview boxes are hidden and a Turning
 sequence box appears. Rotate 90° is not available.
+
+Arranging the tool boxes in tablet mode
+  - The Turning sequence box runs across the whole tool area, from the left
+    edge of the window to the preview, under the other tool boxes, and gets
+    all the height they leave. It can't be moved or resized by itself.
+  - The other boxes sit above it. Drag a box by its title to move it: drop
+    it on the lower half of another box to put it underneath, on the upper
+    half to put it above, or to the right of the last column (or over the
+    preview) to start a new column. A blue line shows where it will go.
+    There can be up to four columns. Stacking boxes suits a tall screen;
+    side by side leaves more height for the turning sequence.
+  - The divider between the tools and the preview stays where you drag it.
+    Normally the preview is just wide enough to show the whole band and the
+    tools get the rest. Double-click the divider to go back to that.
+  - If the tool area is too narrow for your arrangement, the boxes stack
+    into fewer columns (in the same order) until it is wider again. A very
+    narrow tool area on a wide screen can leave no room for the turning
+    sequence; widen it, or move a box into another column.
+  - Your arrangement is remembered, separately from inkle mode's. View >
+    Reset tool layout puts it back as it was.
 
 The threading grid
 The grid at the top has one column per tablet, numbered from 1 at the left.
@@ -389,17 +414,37 @@ is 1×, that's also the pick number.
     then click "+ Add" or press Enter. Undo removes them all at once.
   - "Duplicate last" adds a copy of the top block above it. A common way to
     build a sequence is to duplicate a block, then change a few tablets.
-  - The block you clicked last is the selected block, shaded blue. The
-    buttons under "Selected block" change it all at once: "All F", "All B",
+  - The block you clicked last is the selected row, shaded blue. The
+    buttons after "Selected row" change it all at once: "All F", "All B",
     "Evens → B" (tablets 2, 4, 6... turn backward; others are unchanged)
     and "Odds → B" (tablets 1, 3, 5... turn backward; others unchanged).
   - If there are more tablets than fit, use the scrollbar under the grid, or
-    make the box's column wider (drag the divider on its right, or the
-    box's corner grip sideways; see section 2). Once every tablet fits, the
-    scrollbar goes away.
+    widen the tool area (drag the divider beside the preview). Once every
+    tablet fits, the scrollbar goes away.
   - If there are more blocks than fit, the grid scrolls up and down too. It
-    always keeps the bottom row (block 1) in place. You can also make the
-    box shorter or taller with its corner grip.
+    always keeps the bottom row (block 1) in place. When every row fits,
+    the rows sit at the bottom of the box, just above the buttons.
+  - The "?" button sums up these controls.
+
+Keeping your place while you weave
+  - Check rows off: each row has a small box at its far left. Click it to
+    check the row off as woven; click again to un-check it. Checked rows
+    fade. Once any row is checked, the first row that isn't is outlined in
+    blue, so you can see which row is next.
+  - "Clear checks" un-checks every row (it asks first).
+  - Highlight a whole row: click its row number. Click again to remove the
+    highlight.
+  - Highlight single cells: tick "Highlight cells", then click or drag over
+    cells, in as many rows as you like. Right-click (or right-drag) removes
+    highlights. While it's ticked, clicks highlight cells instead of
+    changing them; untick it to edit the turning sequence again.
+  - "Highlight boxed row" highlights the row outlined in blue, as if you
+    had highlighted every cell in it. It moves up as you check rows off.
+    With nothing checked yet, it's row 1.
+  - While anything is highlighted, everything else is darkened, but you can
+    still read it. "Clear highlights" removes them all.
+  - Checks and highlights are saved with the pattern. They don't change the
+    pattern, and Undo doesn't take them back.
 
 Flipping cards
 To turn a card over partway through, which swaps it between S and Z without
@@ -467,6 +512,10 @@ Turning sequence (tablet weaving)
   Click × ...................... delete the block
   "+ Add [n] rows" ............. add n all-forward 1× rows on top
   Click a tablet number ........ open that tablet's trace
+  Click the box left of a row .. check the row off (or un-check it)
+  Click a row number ........... highlight the whole row (or remove it)
+  "Highlight cells" ticked ..... click / drag highlights cells,
+                                 right-click / drag removes them
 
 Preset swatches
   Left-click ................... make it the current color
@@ -479,6 +528,7 @@ Tool boxes
   Drag the ◢ grip .............. down: box height; sideways: column width
   Double-click the ◢ grip ...... box back to its natural height
   View > Reset tool layout ..... original order and sizes
+  (tablet weaving: see "Arranging the tool boxes in tablet mode", section 13)
 
 Keyboard
   Enter (in a number box) ...... same as that box's button
@@ -499,6 +549,11 @@ Keyboard
 -------------------
 The web version has the same controls as the Windows program, with these
 differences:
+
+Not in the web version yet
+  - Checking rows off, highlighting, and the tablet-mode tool arrangement
+    (section 13) are in the Windows program only for now. The web version
+    opens files that have checks and highlights, but doesn't show them.
 
 Saving and opening
   - In Chrome and Edge, Save and Open work like a desktop program: you

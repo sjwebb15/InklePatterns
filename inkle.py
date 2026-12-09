@@ -1,4 +1,6 @@
 """Inkle weaving pattern generator."""
+import copy
+import itertools
 import json
 import math
 import os
@@ -43,18 +45,24 @@ HINT = "#6B6F76"
 SWATCH = 22  # preset swatch size in pixels
 SWATCH_GAP = 3
 SWATCH_COLS = 5  # palette columns at the box's natural width; a wider box fits more
+SWATCH_COLS_SPAN = 10  # ... and in tablet mode, where the tool boxes sit in a short row above the turning box
 COL_DIVIDER_W = 9  # width of the draggable divider between tool columns
 MIN_PREVIEW_W = 120  # the tool columns never push the preview narrower than this
 TABLET_HOLES = "ABCD"  # a tablet's four holes, clockwise on its front face
 TABLET_TILT_DEG = 21  # lean angle of each tablet's oval, off vertical
 TABLET_FILL = 1.25  # how much of its own cell each oval occupies; >1 lets neighbors overlap
 TURN_CELL_W = 18  # width of one tablet's F/B cell in the turning-sequence editor
-TURN_LABEL_W = 84  # width of the row-number/delete/repeats area at the left of each block row
-TURN_NUM_W = 26  # the row number's part of that area; the delete "×" is in the next TURN_DEL_W px
+TURN_LABEL_W = 102  # width of the check/row-number/delete/repeats area at the left of each block row
+TURN_CHECK_W = 18  # the "done" checkbox, at the far left of that area
+TURN_NUM_W = 26  # the row number's part (after the checkbox); the delete "×" is in the next TURN_DEL_W px
 TURN_DEL_W = 20
+TURN_DIM = 0.55  # brightness of turning cells that aren't highlighted, while anything is highlighted
+TURN_DONE_FADE = 0.6  # how far checked-off (done) rows fade toward white
+ACCENT = "#0067C0"  # Sun Valley's accent blue: checkboxes, the next-row outline
 TABLET_NUM_H = 18  # height of the tablet-number row above the threading grid's hole rows
 TOOL_KEYS = ("warp", "zoom", "preset", "color", "tool", "repeat", "turn")  # default tool-box order
 TOOL_GAP = 6  # padding around each tool box
+TOOL_COLS_MAX = 4  # tool columns: up to 3 normally, 4 above tablet mode's full-width turning box
 TURN_MIN_W = 240  # the turning-sequence box can shrink below its natural size (its grid scrolls)
 
 
@@ -70,6 +78,66 @@ def flow_columns(heights, avail, max_cols=3):
         cols[-1].append(i)
         used += h
     return cols
+
+
+def flow_columns_shortest(heights, widths, avail_w, max_cols=4):
+    """Split boxes (in order) into columns so the tallest column is as short as possible, within
+    avail_w of width -- used above the full-width turning-sequence box, to leave it the most
+    height. Ties go to fewer columns. If no split fits the width, the narrowest one is used
+    (ties to the shortest)."""
+    n = len(heights)
+    if n == 0:
+        return []
+    best = fallback = None
+    # every contiguous split is tried: there are only a handful of boxes
+    for k in range(1, min(max_cols, n) + 1):
+        for cuts in itertools.combinations(range(1, n), k - 1):
+            bounds = (0,) + cuts + (n,)
+            cols = [list(range(bounds[i], bounds[i + 1])) for i in range(k)]
+            tallest = max(sum(heights[i] for i in col) for col in cols)
+            width = sum(max(widths[i] for i in col) for col in cols) + (k - 1) * COL_DIVIDER_W
+            if width <= avail_w and (best is None or tallest < best[0]):
+                best = (tallest, cols)
+            if fallback is None or (width, tallest) < fallback[0]:
+                fallback = ((width, tallest), cols)
+    return (best or fallback)[1]
+
+
+def shade(hex_color, factor):
+    """Darken a color (factor < 1 scales each channel toward black)."""
+    r, g, b = (int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
+    return "#%02X%02X%02X" % tuple(round(v * factor) for v in (r, g, b))
+
+
+def fade(hex_color, amount):
+    """Wash a color out toward white by `amount` (0 = unchanged, 1 = white)."""
+    r, g, b = (int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
+    return "#%02X%02X%02X" % tuple(round(v + (255 - v) * amount) for v in (r, g, b))
+
+
+def new_turn_block(pattern, repeats=1, flips=None):
+    """A turning-sequence block with all its fields. Besides the pattern itself (pattern, repeats,
+    flips), each block carries the weaver's working marks, which never change the pattern: "done"
+    (row checked off), "hl_row" (whole row highlighted) and "hl" (one highlight flag per tablet)."""
+    n = len(pattern)
+    return {"pattern": list(pattern), "repeats": repeats, "flips": list(flips) if flips else [False] * n,
+            "done": False, "hl_row": False, "hl": [False] * n}
+
+
+TURN_MARKS = ("done", "hl_row", "hl")  # a block's working marks (see new_turn_block)
+
+
+def read_turn_marks(blk, n):
+    """A saved block's working marks, or none for files saved before marks existed (v4 and
+    older). Marks never affect the pattern, so a malformed one is dropped rather than refusing
+    to open the file."""
+    done = blk.get("done", False)
+    hl_row = blk.get("hl_row", False)
+    hl = blk.get("hl")
+    return {"done": done if isinstance(done, bool) else False,
+            "hl_row": hl_row if isinstance(hl_row, bool) else False,
+            "hl": list(hl) if isinstance(hl, list) and len(hl) == n and all(isinstance(v, bool) for v in hl)
+            else [False] * n}
 
 
 def _pack_pad(value):
@@ -272,9 +340,9 @@ class InkleApp(tk.Tk):
         self.rotated = False  # rotate the preview 90 deg: rows run left-to-right, threads run top-to-bottom
         self.tablet_colors = []  # per tablet: [A, B, C, D] hole colors, hex or None
         self.tablet_sz = []  # per tablet: True = Z-threaded, False = S-threaded
-        # turning sequence: a list of blocks, each {"pattern": [bool per tablet], "repeats": int};
-        # blocks run in order, each one's per-tablet F/B held for its own repeat count, then the
-        # whole sequence repeats -- lets different tablets reverse at different picks.
+        # turning sequence: a list of blocks (see new_turn_block); blocks run in order, each one's
+        # per-tablet F/B/I held for its own repeat count, then the whole sequence repeats -- lets
+        # different tablets reverse at different picks.
         self.turn_blocks = []
         self._active_turn_block = 0  # which block the bulk-edit buttons act on
         self._turn_drag_block = None
@@ -292,6 +360,8 @@ class InkleApp(tk.Tk):
         self._reflow_pending = None
         self._resizing_box = None  # key of the box whose grip is being dragged
         self._box_drag = None  # in-progress drag of a box by its title
+        self._sash_dragging = False  # the divider beside the preview is being dragged
+        self._turn_hl_stroke = None  # highlight value being painted by the current drag, if any
         self._build_menu()
         # H/U (or tablet threading) grid: full window width, at the very top; cell width scales to fit
         self.grid_canvas = tk.Canvas(self, bg=CANVAS_BG, height=self.grid_height(), highlightthickness=0)
@@ -313,8 +383,11 @@ class InkleApp(tk.Tk):
         self._build_controls(tools_container)
         tools_container.bind("<Configure>", lambda e: self._schedule_tool_reflow())
         paned.add(tools_container, weight=0)
+        paned.bind("<ButtonPress-1>", lambda e: self._on_tools_sash("press"))
         paned.bind("<ButtonRelease-1>", lambda e: self._on_tools_sash("release"))  # it sets the last column's width
         paned.bind("<Double-Button-1>", lambda e: self._on_tools_sash("reset"))
+        # window resized: the full-width turning box (tablet mode) takes whatever the preview doesn't need
+        paned.bind("<Configure>", lambda e: self._schedule_tool_reflow())
 
         right = ttk.Frame(paned)
         paned.add(right, weight=1)
@@ -370,6 +443,11 @@ class InkleApp(tk.Tk):
         if self._reflow_pending is None:
             self._reflow_pending = self.after_idle(self._reflow_tools)
 
+    def _turn_spans(self):
+        """Tablet mode: the turning-sequence box sits under the other tool boxes and spans the
+        whole tool area, from the window's left edge to the preview, with all the height left."""
+        return self.weave_var.get() == "tablet"
+
     def _reflow_tools(self, force=False):
         """Flow the visible tool boxes, in the user's order, into the fewest columns (1-3) that fit
         the available height. Each column is its own stack with its own width, and its boxes fill
@@ -378,7 +456,10 @@ class InkleApp(tk.Tk):
         The flow is sticky: it's worked out afresh only when it has to be (force: a box was moved,
         the type of weaving changed, the layout was reset; or the panel's height changed). Resizing a
         box or column re-wraps text and changes heights, but as long as every column still fits,
-        boxes stay where they are rather than jumping between columns under the pointer."""
+        boxes stay where they are rather than jumping between columns under the pointer.
+
+        In tablet mode the turning-sequence box isn't in the flow: the other boxes go into up to 3
+        columns made as short as possible, and the turning box fills the space under them."""
         self._reflow_pending = None
         avail_h = self.tools_container.winfo_height()
         if self._resizing_box or avail_h <= 1:
@@ -386,18 +467,45 @@ class InkleApp(tk.Tk):
         for key in TOOL_KEYS:
             self._apply_box_size(key)  # a narrower column can make a box's contents taller
         keys = self._visible_tool_keys()
+        span = self._turn_spans() and "turn" in keys
+        if span:
+            keys = [k for k in keys if k != "turn"]
+        if span != self._turn_spanning:
+            # a wider palette (more swatches per row, so fewer rows) above the turning box, where
+            # height is what's short; its usual width in the columns otherwise
+            cols = SWATCH_COLS_SPAN if span else SWATCH_COLS
+            self.pal.configure(width=cols * (SWATCH + SWATCH_GAP))
+            self.update_idletasks()
         heights = dict(zip(keys, (self.box_by_key[k].winfo_reqheight() + 2 * TOOL_GAP for k in keys)))
         current = self._tool_columns
-        keep = (not force and avail_h == self._flow_avail_h and current is not None
-                and [k for col in current for k in col] == keys
-                and all(sum(heights[k] for k in col) <= avail_h or len(col) == 1 for col in current))
+        if span:
+            columns = self._span_columns(keys, heights)
+        else:
+            keep = (not force and avail_h == self._flow_avail_h and current is not None
+                    and [k for col in current for k in col] == keys
+                    and all(sum(heights[k] for k in col) <= avail_h or len(col) == 1 for col in current))
+            columns = current if keep else [[keys[i] for i in col]
+                                            for col in flow_columns([heights[k] for k in keys], avail_h)]
         self._flow_avail_h = avail_h
-        columns = current if keep else [[keys[i] for i in col]
-                                        for col in flow_columns([heights[k] for k in keys], avail_h)]
-        if columns != self._tool_columns or force:
+        self._top_h = max((sum(heights[k] for k in col) for col in columns), default=0) if span else 0
+        if columns != self._tool_columns or force or span != self._turn_spanning:
             self._tool_columns = columns
+            parent = self.tools_container
+            turn = self.box_by_key["turn"]
+            turn.grid_forget()
             for f in self.box_by_key.values():
                 f.pack_forget()
+            self._turn_spanning = span
+            # the turning box's row has no weight: _size_turn_box sets its height exactly, and a
+            # weighted row would let grid squeeze it below its minimum in a very short window
+            parent.rowconfigure(0, weight=0 if span else 1)
+            if span:
+                # spans one more grid column than the tool columns use: an empty one that takes any
+                # width the turning box has beyond the columns, so the columns stay packed together
+                spare = 2 * TOOL_COLS_MAX - 1
+                parent.columnconfigure(spare, weight=1)
+                turn.grid(row=1, column=0, columnspan=spare + 1, sticky="nw", padx=TOOL_GAP, pady=TOOL_GAP)
+                turn.lift()
             for c, (frame, div) in enumerate(zip(self._tool_colframes, self._tool_dividers + [None])):
                 if c < len(columns):
                     frame.grid()
@@ -414,6 +522,61 @@ class InkleApp(tk.Tk):
                     f.pack(in_=self._tool_colframes[c], side="top", fill="x", padx=TOOL_GAP, pady=TOOL_GAP)
                     f.lift()
         self._size_tool_columns()
+
+    def _span_avail_w(self):
+        """Width of the tool area in tablet mode: what the user dragged the divider to, or else
+        everything the band preview doesn't need."""
+        user_w = self.layout.get("turn_span_w")
+        return user_w + 2 * TOOL_GAP if user_w else self.paned.winfo_width() - self._tablet_preview_width()
+
+    def _span_columns(self, keys, heights):
+        """Columns for the boxes above tablet mode's turning box. The user's own arrangement
+        (layout["span_cols"], made by dragging boxes) when it fits the tool area's width; when it
+        doesn't -- or there isn't one -- the shortest arrangement that fits, keeping the boxes in
+        the user's order (stacking them into fewer columns as the area gets narrower)."""
+        avail_w = self._span_avail_w()
+        widths = {k: self._box_width(k) + 2 * TOOL_GAP for k in keys}
+        order = keys
+        user = self.layout.get("span_cols")
+        if user:
+            cols = [[k for k in col if k in keys] for col in user]
+            cols = [col for col in cols if col]
+            missing = [k for k in keys if not any(k in col for col in cols)]  # boxes it doesn't place
+            if missing and len(cols) < TOOL_COLS_MAX:
+                cols.append(missing)
+            elif missing:
+                cols[-1].extend(missing)
+            width = sum(max(widths[k] for k in col) for col in cols) + (len(cols) - 1) * COL_DIVIDER_W
+            if width <= avail_w:
+                return cols
+            order = [k for col in cols for k in col]
+        split = flow_columns_shortest([heights[k] for k in order], [widths[k] for k in order], avail_w)
+        return [[order[i] for i in col] for col in split]
+
+    def _span_drop(self, key, target):
+        """Move a box above the turning box: before/after another box, or into a new column at
+        the right ("__new__"). Starts from the arrangement on screen, and saves the result as the
+        user's own (see _span_columns)."""
+        cols = [[k for k in col if k != key] for col in self._tool_columns or []]
+        cols = [col for col in cols if col]
+        target_key, before = target
+        if target_key == "__new__":
+            cols.append([key])
+        else:
+            for col in cols:
+                if target_key in col:
+                    col.insert(col.index(target_key) + (0 if before else 1), key)
+                    break
+            else:
+                return
+        self.layout["span_cols"] = cols[:TOOL_COLS_MAX - 1] + [sum(cols[TOOL_COLS_MAX - 1:], [])]
+        self.layout["span_cols"] = [col for col in self.layout["span_cols"] if col]
+        self._save_layout()
+        self._reflow_tools(force=True)
+
+    def _box_width(self, key):
+        """The width a box would give its column on its own (see _column_width)."""
+        return max(self._min_box_size(key)[0], self.layout["widths"].get(key) or self._natural_box_size(key)[0])
 
     def _column_width(self, c):
         """A column's box width: as wide as its widest box -- the width the user gave a box, or else
@@ -432,16 +595,53 @@ class InkleApp(tk.Tk):
             if w > 2 * TOOL_GAP and frame.cget("width") != w:
                 frame.configure(width=w)
                 frame.pack_propagate(False)
+            # under the full-width turning box the columns are only as tall as their boxes;
+            # otherwise they stretch to the panel's height (height 0 = no fixed height)
+            if int(frame.cget("height")) != self._top_h:
+                frame.configure(height=self._top_h)
         self._fit_tools_pane()
+        self._size_turn_box()
+
+    def _size_turn_box(self):
+        """Give the full-width turning box exactly the tool area's width and the height left under
+        the other boxes. A fixed size (not its contents' size) so its grid scrolls instead of
+        pushing the tool area wider or off the bottom of the window."""
+        if not self._turn_spanning:
+            return
+        turn = self.box_by_key["turn"]
+        cw, ch = self.tools_container.winfo_width(), self.tools_container.winfo_height()
+        w = max(TURN_MIN_W, cw - 2 * TOOL_GAP)
+        # at least a few rows of the grid, even if that runs the box off the bottom of a very short
+        # window: a grid squeezed to nothing would leave nothing to work on
+        min_h = self._natural_box_size("turn")[1] - self.turn_canvas.winfo_reqheight() + 4 * CELL
+        h = max(min_h, ch - self._top_h - 2 * TOOL_GAP)
+        if turn.pack_propagate() or int(turn.cget("width")) != w or int(turn.cget("height")) != h:
+            turn.pack_propagate(False)
+            turn.configure(width=w, height=h)
+
+    def _tablet_preview_width(self):
+        """Width the tablet band preview needs to show every tablet without scrolling."""
+        n = len(self.tablet_colors)
+        if not n:
+            return 360  # room for the "Enter the number of tablets" message
+        return PAD + LABEL_W + n * round(self.zoom.get()) * 2 + PAD + 24
 
     def _tools_needed_width(self):
         n = len(self._tool_columns or [])
-        return sum(self._column_width(c) + 2 * TOOL_GAP for c in range(n)) + max(0, n - 1) * COL_DIVIDER_W
+        cols = sum(self._column_width(c) + 2 * TOOL_GAP for c in range(n)) + max(0, n - 1) * COL_DIVIDER_W
+        if self._turn_spanning:
+            # the turning box takes the width the user dragged it to, or else everything the
+            # preview doesn't need to show the whole band. The columns above it re-flow to fit
+            # that (_span_columns), so they only widen it when even one column is too wide.
+            return max(cols, self._span_avail_w())
+        return cols
 
     def _fit_tools_pane(self):
         """Put the divider beside the preview at the right edge of the last column. (A
         ttk.PanedWindow sizes its panes once, when first shown, and doesn't follow later changes in
         what they ask for -- so every reflow or column resize has to move the divider itself.)"""
+        if self._sash_dragging:
+            return  # don't pull the divider back while the user is dragging it
         want = self._tools_needed_width()
         # never more than the window allows (leaving the preview some room): asking for more just
         # gets clamped, the move re-triggers this layout, and it asks again -- forever
@@ -499,6 +699,8 @@ class InkleApp(tk.Tk):
     def _apply_box_size(self, key):
         """Give a box the user's height (never less than its minimum), or let it size to its
         contents. Its width always comes from its column."""
+        if key == "turn" and self._turn_spans():
+            return  # sized by _size_turn_box instead
         f = self.box_by_key[key]
         h = self.layout["heights"].get(key)
         if not h:
@@ -530,7 +732,14 @@ class InkleApp(tk.Tk):
                 return
             d["moved"] = True
             d["target"] = self._box_drop_target(event.x_root, event.y_root)
-            if d["target"]:
+            self._drop_mark.place_forget()  # place keeps options from the last call otherwise
+            if d["target"] and d["target"][0] == "__new__":
+                # a new column, right of the last: an upright line where it will start
+                last = self._tool_colframes[len(self._tool_columns) - 1]
+                self._drop_mark.place(in_=self.tools_container, x=last.winfo_x() + last.winfo_width() + 2,
+                                      y=TOOL_GAP, width=3, height=max(self._top_h - 2 * TOOL_GAP, 20))
+                self._drop_mark.lift()
+            elif d["target"]:
                 tk_, before = d["target"]
                 self._drop_mark.place(in_=self.box_by_key[tk_], relx=0, relwidth=1, rely=0 if before else 1,
                                       y=-5 if before else 2, height=3)
@@ -538,7 +747,13 @@ class InkleApp(tk.Tk):
             return
         self._drop_mark.place_forget()
         self._box_drag = None
-        if d["moved"] and d["target"] and d["target"][0] != key:
+        if not (d["moved"] and d["target"]):
+            return
+        if self._turn_spanning:  # tablet mode: arranged freely in columns above the turning box
+            if d["target"][0] != key:
+                self._span_drop(key, d["target"])
+            return
+        if d["target"][0] != key:
             target, before = d["target"]
             order = [k for k in self.layout["order"] if k != key]
             order.insert(order.index(target) + (0 if before else 1), key)
@@ -548,7 +763,13 @@ class InkleApp(tk.Tk):
 
     def _box_drop_target(self, x_root, y_root):
         """(box key, before?) for a drop at a screen point: the column nearest the pointer, then the
-        first box in it whose middle is below the pointer (else after its last box)."""
+        first box in it whose middle is below the pointer (else after its last box). In tablet
+        mode, past the right edge of the last column means a new column there: ("__new__", None)."""
+        cols = self._tool_columns or []
+        if self._turn_spanning and cols and len(cols) < TOOL_COLS_MAX:
+            last = self._tool_colframes[len(cols) - 1]
+            if x_root > last.winfo_rootx() + last.winfo_width() + 8:
+                return "__new__", None
         best = None
         for frame, col in zip(self._tool_colframes, self._tool_columns or []):
             left, right = frame.winfo_rootx(), frame.winfo_rootx() + frame.winfo_width()
@@ -624,7 +845,21 @@ class InkleApp(tk.Tk):
             self._reflow_tools()
 
     def _on_tools_sash(self, phase):
-        """The divider beside the preview is the right edge of the last tool column."""
+        """The divider beside the preview is the right edge of the last tool column -- or, in
+        tablet mode, of the full-width turning box (double-click it to go back to filling all the
+        width the preview doesn't need)."""
+        if phase == "press":
+            self._sash_dragging = self.paned.sashpos(0)  # where it started (always truthy: > 0)
+            return
+        start, self._sash_dragging = self._sash_dragging, False
+        if self._turn_spanning:
+            if phase == "reset":
+                self.layout.pop("turn_span_w", None)
+            elif self.paned.sashpos(0) != start:  # a click without a drag keeps the automatic width
+                self.layout["turn_span_w"] = max(TURN_MIN_W, self.paned.sashpos(0) - 2 * TOOL_GAP)
+            self._save_layout()
+            self._reflow_tools()
+            return
         n = len(self._tool_columns or [])
         if not n:
             return
@@ -662,6 +897,19 @@ class InkleApp(tk.Tk):
             values = data.get(field)
             if isinstance(values, dict):
                 layout[field] = {k: v for k, v in values.items() if k in TOOL_KEYS and valid(v)}
+        if valid(data.get("turn_span_w")):  # tablet mode's full-width turning box, if the user sized it
+            layout["turn_span_w"] = data["turn_span_w"]
+        span_cols = data.get("span_cols")  # tablet mode: the user's columns above the turning box
+        if isinstance(span_cols, list) and len(span_cols) <= TOOL_COLS_MAX:
+            seen, cols = set(), []
+            for col in span_cols:
+                if isinstance(col, list):
+                    col = [k for k in col if isinstance(k, str) and k in TOOL_KEYS and k != "turn" and k not in seen]
+                    seen.update(col)
+                    if col:
+                        cols.append(col)
+            if cols:
+                layout["span_cols"] = cols
         return layout
 
     def _save_layout(self):
@@ -678,16 +926,19 @@ class InkleApp(tk.Tk):
         self.box_by_key = {}
         self.box_title = {}
         self._tool_columns = None
+        self._turn_spanning = False  # whether the turning box is currently laid out full-width
+        self._top_h = 0  # height of the tool columns above the full-width turning box
         self._flow_avail_h = None  # panel height the current flow was worked out for
         self._wrap_labels = set()  # help text that re-wraps to its box's width
         # column stacks, created before the boxes so the boxes (packed into them) draw on top, with a
         # draggable divider between each pair of columns
-        self._tool_colframes = [ttk.Frame(parent) for _ in range(3)]
+        # (up to 3 columns normally; a 4th only in the short row above tablet mode's turning box)
+        self._tool_colframes = [ttk.Frame(parent) for _ in range(TOOL_COLS_MAX)]
         self._tool_dividers = []
         parent.rowconfigure(0, weight=1)
         for c, frame in enumerate(self._tool_colframes):
             frame.grid(row=0, column=2 * c, sticky="ns")
-            if c < 2:
+            if c < TOOL_COLS_MAX - 1:
                 div = ttk.Frame(parent, width=COL_DIVIDER_W, cursor="sb_h_double_arrow")
                 div.grid(row=0, column=2 * c + 1, sticky="ns", pady=TOOL_GAP)
                 line = ttk.Separator(div, orient="vertical")
@@ -699,10 +950,17 @@ class InkleApp(tk.Tk):
                     w.bind("<Double-Button-1>", lambda e, c=c: self._on_col_divider(c, e, "reset"))
                 self._tool_dividers.append(div)
 
-        def box(key, text):
+        def box(key, text, movable=True):
+            """A tool box. Unmovable boxes (the turning sequence, which only shows in tablet mode
+            and always fills the space under the others there) get no title drag or corner grip."""
             f = ttk.LabelFrame(parent, padding=10)
-            title = ttk.Label(f, text=text, style="TLabelframe.Label", cursor="fleur")
+            title = ttk.Label(f, text=text, style="TLabelframe.Label", cursor="fleur" if movable else "")
             f.configure(labelwidget=title)
+            f.bind("<Configure>", lambda e: self._schedule_tool_reflow())
+            self.box_by_key[key] = f
+            self.box_title[key] = title
+            if not movable:
+                return f
             title.bind("<ButtonPress-1>", lambda e: self._on_box_title(key, e, "press"))
             title.bind("<B1-Motion>", lambda e: self._on_box_title(key, e, "motion"))
             title.bind("<ButtonRelease-1>", lambda e: self._on_box_title(key, e, "release"))
@@ -712,9 +970,6 @@ class InkleApp(tk.Tk):
             grip.bind("<B1-Motion>", lambda e: self._on_box_grip(key, e, "motion"))
             grip.bind("<ButtonRelease-1>", lambda e: self._on_box_grip(key, e, "release"))
             grip.bind("<Double-Button-1>", lambda e: self._on_box_grip(key, e, "reset"))
-            f.bind("<Configure>", lambda e: self._schedule_tool_reflow())
-            self.box_by_key[key] = f
-            self.box_title[key] = title
             grips.append(grip)
             return f
 
@@ -774,11 +1029,9 @@ class InkleApp(tk.Tk):
         ttk.Radiobutton(tool_f, text="Select repeat rows", variable=self.mode, value="range").pack(anchor="w", pady=2)
         hint(tool_f, "Shift+click = pick-up. Right-click erases (or resets range).")
 
-        turn_f = self.turn_f = box("turn", "Turning sequence")
-        wrapping_label(turn_f, "Each row (block) holds a per-tablet F/B pattern for its repeat count. "
-                               "Pick 1 is the bottom row.").pack(side="top", anchor="w", fill="x")
-        # controls under the grid are packed first (from the bottom), so if the user makes the box
-        # shorter, the grid area in the middle is what shrinks -- and then scrolls
+        turn_f = self.turn_f = box("turn", "Turning sequence", movable=False)
+        # controls under the grid are packed first (from the bottom), so if the box is short, the
+        # grid area above them is what shrinks -- and then scrolls
         below = ttk.Frame(turn_f)
         below.pack(side="bottom", fill="x")
         area = self._turn_area = ttk.Frame(turn_f)
@@ -800,39 +1053,68 @@ class InkleApp(tk.Tk):
         self.turn_canvas.bind("<Button-3>", lambda e: self._on_turn_click(e, True, True))
         self.turn_canvas.bind("<B3-Motion>", lambda e: self._on_turn_click(e, True))
         self.turn_canvas.bind("<MouseWheel>", lambda e: self.turn_canvas.yview_scroll(-1 if e.delta > 0 else 1, "units"))
-        brow = ttk.Frame(below)
-        brow.pack(anchor="w")
-        ttk.Button(brow, text="+ Add", command=self._add_turn_block).pack(side="left")
+        # groups of controls that flow into as many rows as the box's width needs
+        ctl = ttk.Frame(below)
+        ctl.pack(side="top", anchor="w", fill="x")
+        self._wrap_labels.add(ctl)  # its width follows the box's, like re-wrapping text
+        groups = []
+
+        def group():
+            g = ttk.Frame(ctl)
+            groups.append(g)
+            return g
+
+        g = group()
+        ttk.Button(g, text="+ Add", command=self._add_turn_block).pack(side="left")
         self.add_rows_var = tk.StringVar(value="1")
-        ae = ttk.Entry(brow, textvariable=self.add_rows_var, width=4)
+        ae = ttk.Entry(g, textvariable=self.add_rows_var, width=4)
         ae.pack(side="left", padx=(6, 4))
         ae.bind("<Return>", lambda _: self._add_turn_block())
-        ttk.Label(brow, text="rows").pack(side="left")
-        ttk.Button(below, text="Duplicate last", command=self._duplicate_turn_block).pack(anchor="w", pady=(6, 0))
-        ttk.Label(below, text="Selected block:", foreground=HINT).pack(anchor="w", pady=(8, 2))
-        bulk1 = ttk.Frame(below)
-        bulk1.pack(anchor="w")
-        ttk.Button(bulk1, text="All F", width=8, command=lambda: self._bulk_turn_block("f")).pack(side="left")
-        ttk.Button(bulk1, text="All B", width=8, command=lambda: self._bulk_turn_block("b")
-                  ).pack(side="left", padx=(4, 0))
-        bulk2 = ttk.Frame(below)
-        bulk2.pack(anchor="w", pady=(4, 0))
-        ttk.Button(bulk2, text="Evens → B", width=8, command=lambda: self._bulk_turn_block("evens")
-                  ).pack(side="left")
-        ttk.Button(bulk2, text="Odds → B", width=8, command=lambda: self._bulk_turn_block("odds")
-                  ).pack(side="left", padx=(4, 0))
-        hint(below, "Click a tablet to toggle F/B, drag for a range. Right-click (or drag) sets idle -- "
-                    "the card doesn't turn. Shift+click flips S↔Z there (marked with a pink corner). "
-                    "Click × to delete a block, the repeat count to change it (right-click -1).")
-        trow2 = ttk.Frame(below)
-        trow2.pack(anchor="w", pady=(8, 0))
-        ttk.Label(trow2, text="Trace tablet #:").pack(side="left")
+        ttk.Label(g, text="rows").pack(side="left")
+        ttk.Button(g, text="Duplicate last", command=self._duplicate_turn_block).pack(side="left", padx=(8, 0))
+        g = group()
+        ttk.Label(g, text="Selected row:", foreground=HINT).pack(side="left", padx=(0, 4))
+        for text, kind in (("All F", "f"), ("All B", "b"), ("Evens → B", "evens"), ("Odds → B", "odds")):
+            ttk.Button(g, text=text, command=lambda k=kind: self._bulk_turn_block(k)
+                       ).pack(side="left", padx=(0, 4))
+        g = group()
+        self.turn_hl_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(g, text="Highlight cells", variable=self.turn_hl_var).pack(side="left")
+        self.turn_hl_next_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(g, text="Highlight boxed row", variable=self.turn_hl_next_var,
+                        command=self._draw_turn_blocks).pack(side="left", padx=(10, 0))
+        ttk.Button(g, text="Clear highlights", command=self._clear_turn_highlights).pack(side="left", padx=(6, 0))
+        ttk.Button(g, text="Clear checks", command=self._clear_turn_checks).pack(side="left", padx=(6, 0))
+        g = group()
+        ttk.Label(g, text="Trace tablet #:").pack(side="left")
         self.trace_var = tk.StringVar(value="1")
-        te = ttk.Entry(trow2, textvariable=self.trace_var, width=5)
+        te = ttk.Entry(g, textvariable=self.trace_var, width=5)
         te.pack(side="left", padx=(4, 4))
         te.bind("<Return>", lambda _: self._open_trace_from_entry())
-        ttk.Button(trow2, text="Go", width=4, command=self._open_trace_from_entry).pack(side="left")
-        hint(below, "Or click a tablet's number in the number row below the blocks.")
+        ttk.Button(g, text="Go", width=4, command=self._open_trace_from_entry).pack(side="left")
+        ttk.Button(g, text="?", width=3, command=self._turn_help).pack(side="left", padx=(12, 0))
+
+        gap_x, gap_y = 16, 6
+
+        def flow_groups(event=None):
+            """Place the groups left to right like words, starting a new line when the next won't
+            fit, and make the controls area exactly as tall as the lines need."""
+            avail = ctl.winfo_width()
+            if avail <= 1:
+                return
+            x = y = line_h = 0
+            for g in groups:
+                w, h = g.winfo_reqwidth(), g.winfo_reqheight()
+                if x and x + w > avail:
+                    x, y, line_h = 0, y + line_h + gap_y, 0
+                g.place(x=x, y=y)
+                x += w + gap_x
+                line_h = max(line_h, h)
+            if int(ctl.cget("height")) != y + line_h:
+                ctl.configure(height=y + line_h)
+
+        ctl.bind("<Configure>", flow_groups)
+        ctl.configure(height=sum(g.winfo_reqheight() + gap_y for g in groups))  # until the first real layout
 
         preset_f = box("preset", "Preset colors")
         # the swatches re-wrap to the box's width: a wider box gives more columns and fewer rows
@@ -949,7 +1231,7 @@ class InkleApp(tk.Tk):
 
     def _default_turn_blocks(self, n):
         """Classic 4F/4B, one row per pick like a printed draft."""
-        return [{"pattern": [d] * n, "repeats": 1, "flips": [False] * n} for d in "FFFFBBBB"]
+        return [new_turn_block([d] * n) for d in "FFFFBBBB"]
 
     def _draw_turn_blocks(self):
         """Redraw the turning-sequence editor bottom-up, the way drafts are read: the first block is
@@ -966,43 +1248,84 @@ class InkleApp(tk.Tk):
             c.configure(scrollregion=(0, 0, 1, 1))
             return
         content_w = TURN_LABEL_W + n * TURN_CELL_W
-        c.configure(scrollregion=(0, 0, content_w, rows * CELL))
-        # bottom-up: if the grid is taller than the space for it, keep the same distance from the
-        # bottom (block 1) in view when the box is resized or blocks are added on top. Tk on its
-        # own would keep the top fixed and slide block 1 out of view.
         total = rows * CELL
-        top = max(0, total - max(c.winfo_height(), 1) - self._turn_from_bottom)
-        c.yview_moveto(top / total)
+        visible = max(c.winfo_height(), 1)
+        if total <= visible:
+            # everything fits: sit the rows at the bottom, just above the controls (pick 1 is the
+            # bottom row), by starting the scroll region above the content
+            c.configure(scrollregion=(0, total - visible, content_w, total))
+            c.yview_moveto(0)
+        else:
+            # bottom-up: keep the same distance from the bottom (block 1) in view when the box is
+            # resized or blocks are added on top. Tk on its own would keep the top fixed and slide
+            # block 1 out of view.
+            c.configure(scrollregion=(0, 0, content_w, total))
+            top = max(0, total - visible - self._turn_from_bottom)
+            c.yview_moveto(top / total)
         for i in range(n):
             x = TURN_LABEL_W + (i + 0.5) * TURN_CELL_W
             c.create_text(x, len(blocks) * CELL + CELL / 2, text=str(i + 1), font=("Segoe UI", 8))
         fills = {"F": "#C9A227", "B": "#5B6B8C", "I": CANVAS_BG}
+        # while anything is highlighted, everything that isn't is darkened (but stays readable)
+        any_done = any(b["done"] for b in blocks)
+        hl_next = self.turn_hl_next_var.get()
+        # the boxed row: the first not yet checked off, i.e. where the weaver is. Shown once any
+        # row is checked, or always with "Highlight boxed row" on (then it's row 1 to start with).
+        next_up = (next((bi for bi, b in enumerate(blocks) if not b["done"]), None)
+                   if any_done or hl_next else None)
+        hl_next_row = next_up if hl_next else None  # highlighted as if every cell in it were
+        any_hl = hl_next_row is not None or any(b["hl_row"] or any(b["hl"]) for b in blocks)
+
+        def look(color, bright, done):
+            if done:
+                color = fade(color, TURN_DONE_FADE)
+            return color if bright else shade(color, TURN_DIM)
+
+        x_check = TURN_CHECK_W / 2
+        x_num = TURN_CHECK_W + TURN_NUM_W
         for bi, b in enumerate(blocks):
             y0 = (len(blocks) - 1 - bi) * CELL
+            ym = y0 + CELL / 2
+            done = b["done"]
+            row_bright = not any_hl or b["hl_row"] or bi == hl_next_row
             bg = "#E7EEF8" if bi == self._active_turn_block else CANVAS_BG
-            c.create_rectangle(0, y0, content_w, y0 + CELL, fill=bg, outline="")
-            c.create_text(TURN_NUM_W - 4, y0 + CELL / 2, text=str(bi + 1), anchor="e", font=("Segoe UI", 8),
-                          fill=HINT)  # row number, counting up from 1 at the bottom
-            c.create_text(TURN_NUM_W + TURN_DEL_W / 2, y0 + CELL / 2, text="×", font=("Segoe UI", 10, "bold"),
-                          fill="#A33333")
-            c.create_text(TURN_LABEL_W - 16, y0 + CELL / 2, text=f"{b['repeats']}×", font=("Segoe UI", 9))
+            c.create_rectangle(0, y0, content_w, y0 + CELL, fill=look(bg, row_bright, False), outline="")
+            # done checkbox
+            c.create_rectangle(x_check - 6, ym - 6, x_check + 6, ym + 6, outline=ACCENT if done else HINT,
+                               fill=ACCENT if done else "#FFFFFF")
+            if done:
+                c.create_line(x_check - 3.5, ym, x_check - 1, ym + 3, x_check + 4, ym - 3.5, fill="#FFFFFF", width=2)
+            text_fill = look("#1A1A1A", row_bright, done)
+            # row number, counting up from 1 at the bottom; bold when the whole row is highlighted
+            c.create_text(x_num - 4, ym, text=str(bi + 1), anchor="e",
+                          font=("Segoe UI", 8, "bold" if b["hl_row"] else "normal"),
+                          fill=text_fill if b["hl_row"] else look(HINT, row_bright, done))
+            c.create_text(x_num + TURN_DEL_W / 2, ym, text="×", font=("Segoe UI", 10, "bold"),
+                          fill=look("#A33333", row_bright, done))
+            c.create_text(TURN_LABEL_W - 16, ym, text=f"{b['repeats']}×", font=("Segoe UI", 9), fill=text_fill)
             flips = b.get("flips", [False] * n)
             for i, state in enumerate(b["pattern"]):
                 x0 = TURN_LABEL_W + i * TURN_CELL_W
+                bright = row_bright or b["hl"][i]
                 c.create_rectangle(x0 + 1, y0 + 2, x0 + TURN_CELL_W - 1, y0 + CELL - 2,
-                                   fill=fills[state], outline=LINE)
+                                   fill=look(fills[state], bright, done), outline=look(LINE, bright, done))
                 if state != "I":
-                    c.create_text(x0 + TURN_CELL_W / 2, y0 + CELL / 2, text=state, fill="#FFFFFF",
+                    letter = shade(fills[state], 0.75) if done else "#FFFFFF"  # white is unreadable once faded
+                    c.create_text(x0 + TURN_CELL_W / 2, ym, text=state, fill=look(letter, bright, False),
                                   font=("Segoe UI", 8, "bold"))
                 if i < len(flips) and flips[i]:  # flip marker: small triangle, top-right corner
                     c.create_polygon(x0 + TURN_CELL_W - 7, y0 + 2, x0 + TURN_CELL_W - 1, y0 + 2,
-                                     x0 + TURN_CELL_W - 1, y0 + 8, fill="#E8699A", outline="")
+                                     x0 + TURN_CELL_W - 1, y0 + 8, fill=look("#E8699A", bright, done), outline="")
+        if next_up is not None:  # the first row not yet checked off: where the weaver is
+            y0 = (len(blocks) - 1 - next_up) * CELL
+            c.create_rectangle(1, y0 + 1, content_w - 1, y0 + CELL - 1, outline=ACCENT, width=2)
 
     def _on_turn_click(self, event, erase, press=False):
         if not self.turn_blocks or not self.tablet_colors:
             return
         if press:
             self._stroke_saved = False
+            self._turn_hl_stroke = None  # set below only if this press lands on a cell
         x, y = self.turn_canvas.canvasx(event.x), self.turn_canvas.canvasy(event.y)
         row = int(y // CELL)  # counted from the top; blocks are drawn bottom-up
         nb = len(self.turn_blocks)
@@ -1024,8 +1347,18 @@ class InkleApp(tk.Tk):
         tablet = int((x - TURN_LABEL_W) // TURN_CELL_W)
         if not 0 <= tablet < n:
             return
-        self._active_turn_block = block_idx
         block = self.turn_blocks[block_idx]
+        if self.turn_hl_var.get():
+            # highlighting: paint (or with right-click remove) highlights over any cells the drag
+            # crosses, in any row; the first cell decides whether this stroke adds or removes.
+            # A working mark, not a pattern change, so not undoable (like checking rows off).
+            if press:
+                self._turn_hl_stroke = False if erase else not block["hl"][tablet]
+            if self._turn_hl_stroke is not None and block["hl"][tablet] != self._turn_hl_stroke:
+                block["hl"][tablet] = self._turn_hl_stroke
+                self._draw_turn_blocks()
+            return
+        self._active_turn_block = block_idx
         if press:
             self._turn_shift_stroke = bool(event.state & 0x1)
         if self._turn_shift_stroke:
@@ -1053,7 +1386,15 @@ class InkleApp(tk.Tk):
             self.redraw()
 
     def _on_turn_label_click(self, block_idx, x, erase):
-        if x < TURN_NUM_W:  # the row number itself does nothing
+        b = self.turn_blocks[block_idx]
+        if x < TURN_CHECK_W:  # check the row off as woven (or un-check it)
+            b["done"] = not b["done"]
+            self._draw_turn_blocks()
+            return
+        x -= TURN_CHECK_W
+        if x < TURN_NUM_W:  # the row number highlights the whole row
+            b["hl_row"] = not b["hl_row"]
+            self._draw_turn_blocks()
             return
         if x < TURN_NUM_W + TURN_DEL_W:  # delete glyph
             if len(self.turn_blocks) > 1 and not erase:
@@ -1084,7 +1425,7 @@ class InkleApp(tk.Tk):
             return
         self._push_undo()
         for _ in range(count):
-            self.turn_blocks.append({"pattern": ["F"] * n, "repeats": 1, "flips": [False] * n})
+            self.turn_blocks.append(new_turn_block(["F"] * n))
         self._active_turn_block = len(self.turn_blocks) - 1
         self._draw_turn_blocks()
         self.redraw()
@@ -1094,9 +1435,8 @@ class InkleApp(tk.Tk):
             return
         self._push_undo()
         src = self.turn_blocks[-1]
-        n = len(src["pattern"])
-        self.turn_blocks.append({"pattern": list(src["pattern"]), "repeats": src["repeats"],
-                                 "flips": list(src.get("flips", [False] * n))})
+        # the pattern is copied, not the working marks: the copy hasn't been woven or highlighted
+        self.turn_blocks.append(new_turn_block(src["pattern"], src["repeats"], src.get("flips")))
         self._active_turn_block = len(self.turn_blocks) - 1
         self._draw_turn_blocks()
         self.redraw()
@@ -1117,6 +1457,40 @@ class InkleApp(tk.Tk):
             b["pattern"] = [("B" if (i + 1) % 2 == 1 else b["pattern"][i]) for i in range(n)]
         self._draw_turn_blocks()
         self.redraw()
+
+    def _turn_help(self):
+        messagebox.showinfo("Turning sequence", (
+            "Pick 1 is the bottom row; later rows stack above it.\n\n"
+            "Click a tablet's cell to toggle F/B (drag for a range). Right-click (or right-drag) sets "
+            "idle: the card doesn't turn. Shift+click flips the card S↔Z from that row on (pink corner).\n\n"
+            "Left of each row:\n"
+            "  • the box checks the row off as woven; the first unchecked row is outlined in blue\n"
+            "  • the row number highlights the whole row\n"
+            "  • × deletes the row\n"
+            "  • the count is how many picks the row repeats (click +1, right-click −1)\n\n"
+            "Highlight cells: while it's on, click or drag to highlight cells instead of changing "
+            "them (right-click removes). While anything is highlighted, everything else is darkened.\n\n"
+            "Highlight boxed row: the row outlined in blue (the first one not checked off) is "
+            "highlighted too, so it moves up as you check rows off.\n\n"
+            "Checks and highlights are saved with the pattern, but they aren't undone by Undo.\n\n"
+            "Click a tablet's number under the rows to trace it pick by pick."), parent=self)
+
+    def _clear_turn_highlights(self):
+        for b in self.turn_blocks:
+            b["hl_row"] = False
+            b["hl"] = [False] * len(b["pattern"])
+        self._draw_turn_blocks()
+
+    def _clear_turn_checks(self):
+        """Un-check every row. Asks first: checks record weaving progress and can't be undone."""
+        if not any(b["done"] for b in self.turn_blocks):
+            return
+        if not messagebox.askyesno("Clear checks", "Un-check every row of the turning sequence?\n\n"
+                                                   "This can't be undone."):
+            return
+        for b in self.turn_blocks:
+            b["done"] = False
+        self._draw_turn_blocks()
 
     def _open_trace_from_entry(self):
         try:
@@ -1177,6 +1551,8 @@ class InkleApp(tk.Tk):
         if z != self._zoom_last:
             self._zoom_last = z
             self.redraw()
+            if self._turn_spanning:
+                self._schedule_tool_reflow()  # the band's width changed, so the turning box's does
 
     def _build_palette(self):
         step = SWATCH + SWATCH_GAP
@@ -1266,12 +1642,9 @@ class InkleApp(tk.Tk):
 
     def _snapshot(self):
         if self.weave_var.get() == "tablet":
-            n = len(self.tablet_colors)
             return {"mode": "tablet", "tablet_colors": [list(c) for c in self.tablet_colors],
                     "tablet_sz": list(self.tablet_sz),
-                    "turn_blocks": [{"pattern": list(b["pattern"]), "repeats": b["repeats"],
-                                     "flips": list(b.get("flips", [False] * n))}
-                                    for b in self.turn_blocks]}
+                    "turn_blocks": copy.deepcopy(self.turn_blocks)}
         return {"mode": "inkle", "threads": list(self.threads), "pickups": set(self.pickups)}
 
     def _push_undo(self):
@@ -1301,9 +1674,15 @@ class InkleApp(tk.Tk):
         if state["mode"] == "tablet":
             self.tablet_colors = [list(c) for c in state["tablet_colors"]]
             self.tablet_sz = list(state["tablet_sz"])
-            self.turn_blocks = [{"pattern": list(b["pattern"]), "repeats": b["repeats"],
-                                 "flips": list(b.get("flips", [False] * len(b["pattern"])))}
-                                for b in state["turn_blocks"]]
+            restored = copy.deepcopy(state["turn_blocks"])
+            # checks and highlights aren't undoable: undoing a pattern edit keeps the rows checked
+            # off since. Only when the rows themselves changed (a block added or deleted) are the
+            # marks taken from the snapshot instead, since they no longer line up row for row.
+            if len(restored) == len(self.turn_blocks):
+                for new, cur in zip(restored, self.turn_blocks):
+                    for k in TURN_MARKS:
+                        new[k] = copy.deepcopy(cur[k])
+            self.turn_blocks = restored
             self._active_turn_block = min(self._active_turn_block, len(self.turn_blocks) - 1)
             self.count_var.set(str(len(self.tablet_colors)))
             self._draw_turn_blocks()
@@ -1336,7 +1715,9 @@ class InkleApp(tk.Tk):
         if not path:
             return
         if tablet:
-            data = {"version": 4, "mode": "tablet", "tablet_colors": self.tablet_colors,
+            # v5 adds each block's working marks (done, hl_row, hl); older versions of the app
+            # ignore them, and files without them open with none
+            data = {"version": 5, "mode": "tablet", "tablet_colors": self.tablet_colors,
                     "tablet_sz": self.tablet_sz, "turn_blocks": self.turn_blocks}
         else:
             data = {"version": 2, "mode": "inkle", "threads": self.threads, "pickups": sorted(self.pickups),
@@ -1387,7 +1768,9 @@ class InkleApp(tk.Tk):
                     if not (isinstance(flips, list) and len(flips) == len(colors) and
                             all(isinstance(v, bool) for v in flips)):
                         raise ValueError("invalid turning block flips")
-                    blocks.append({"pattern": list(pattern), "repeats": repeats, "flips": list(flips)})
+                    block = new_turn_block(pattern, repeats, flips)
+                    block.update(read_turn_marks(blk, len(colors)))  # none in v4 and older files
+                    blocks.append(block)
             else:
                 threads = data["threads"]
                 if not (isinstance(threads, list) and 1 <= len(threads) <= 200 and
@@ -1396,7 +1779,7 @@ class InkleApp(tk.Tk):
                 pickups = {(int(i), int(r)) for i, r in data.get("pickups", [])}
                 rng = data.get("range")
                 rng = (int(rng[0]), int(rng[1])) if isinstance(rng, list) and len(rng) == 2 else None
-        except (OSError, ValueError, KeyError, TypeError) as e:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             messagebox.showerror("Open failed", f"Could not read {os.path.basename(path)}: {e}")
             return
         self.weave_var.set(mode)
@@ -1621,6 +2004,7 @@ class InkleApp(tk.Tk):
         self.redraw()
         if self.weave_var.get() == "tablet" and hasattr(self, "turn_canvas"):
             self._draw_turn_blocks()
+            self._schedule_tool_reflow()  # the tablet count may have changed, and with it the band's width
 
     def cell_at(self, x, y):
         """Return (thread, row) for a point in the preview, or None."""
