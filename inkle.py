@@ -1678,7 +1678,7 @@ class InkleApp(tk.Tk):
             # checks and highlights aren't undoable: undoing a pattern edit keeps the rows checked
             # off since. Only when the rows themselves changed (a block added or deleted) are the
             # marks taken from the snapshot instead, since they no longer line up row for row.
-            if len(restored) == len(self.turn_blocks):
+            if len(restored) == len(self.turn_blocks) and len(state["tablet_colors"]) == len(self.tablet_colors):
                 for new, cur in zip(restored, self.turn_blocks):
                     for k in TURN_MARKS:
                         new[k] = copy.deepcopy(cur[k])

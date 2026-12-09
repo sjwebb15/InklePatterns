@@ -550,11 +550,6 @@ Keyboard
 The web version has the same controls as the Windows program, with these
 differences:
 
-Not in the web version yet
-  - Checking rows off, highlighting, and the tablet-mode tool arrangement
-    (section 13) are in the Windows program only for now. The web version
-    opens files that have checks and highlights, but doesn't show them.
-
 Saving and opening
   - In Chrome and Edge, Save and Open work like a desktop program: you
     choose where the file goes, and Save updates the same file afterwards.
@@ -581,7 +576,12 @@ Tool box layout
   - There's no View menu: use the "Reset layout" button at the top of the
     page to restore the original order and sizes.
   - In a narrow window (such as a phone) the boxes are stacked one above
-    the other in your chosen order, and can't be resized or dragged.
+    the other in your chosen order, and can't be resized or dragged. In
+    tablet weaving the Turning sequence box is stacked with the others
+    there, rather than running across under them.
+  - In tablet weaving, if the tool area is too short for the boxes above
+    the Turning sequence box plus a few rows of its grid, the tool area
+    scrolls up and down, rather than running off the bottom of the window.
 
 Repeat preview and tablet trace
   - Each opens as a panel on top of the page rather than a separate
@@ -597,6 +597,8 @@ Tablets and touch screens
     Pick-up tool.
   - To flip cards without a Shift key, tick "Flip mode" in the Turning
     sequence box: each click or tap then marks or removes a flip.
+  - With "Highlight cells" ticked, tap cells to highlight them; tick Eraser
+    to remove highlights with a tap.
   - In the turning sequence, a tap changes one cell. Swipe to scroll a
     sequence that is wider than the box.
 

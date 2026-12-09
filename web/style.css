@@ -46,6 +46,16 @@ main { flex: 1; display: flex; min-height: 0; }
 /* boxes flow into 1-3 column stacks (arrangeTools); each column has its own width (natural, or
    set by dragging the divider after it) and its boxes fill that width */
 #tools { display: flex; padding: 12px; align-items: stretch; }
+#toolRow { flex: none; display: flex; align-items: stretch; }
+/* tablet mode (not on phones): the turning-sequence box sits under the columns and spans the whole
+   tool area, whose width app.js sets (arrangeTools); the box gets all the height left, down to a
+   few rows of its grid -- below that the tool area scrolls */
+#tools.span { flex-direction: column; height: 100%; }
+#tools.span > #turnBox { flex: 1 1 auto; min-height: 0; margin-top: 12px; }
+#tools.span #turnScroll { width: auto; min-height: 112px; }
+#tools.span > #turnBox > .grip { display: none; }
+#tools.span > #turnBox h2 { cursor: default; }
+#tools.span #palette { width: 247px; } /* 10 swatches per row: fewer rows, so the columns are shorter */
 .toolcol { flex: none; display: flex; flex-direction: column; align-items: stretch; gap: 12px; }
 .toolcol[hidden], .coldiv[hidden] { display: none; }
 .coldiv { flex: none; width: 13px; margin: 0 -1px; cursor: col-resize; touch-action: none; position: relative; }
@@ -152,15 +162,25 @@ input[type=radio], input[type=checkbox] { accent-color: var(--accent); margin: 0
 }
 .box.dragging { opacity: 0.5; }
 #dropMark { position: fixed; height: 3px; background: var(--accent); pointer-events: none; z-index: 10; }
+#dropMark.upright { height: auto; width: 3px; } /* a new column, in tablet mode */
 
 /* turning sequence: the grid's cells stay a fixed size; its area fills the box (380 px wide at the
    box's natural width) and scrolls whichever way it doesn't fit, taking up (or giving back) height
    when the box is resized */
 #turnBox { display: flex; flex-direction: column; }
 #turnBox > * { flex-shrink: 0; }
-#turnScroll { flex: 1 1 auto; min-height: 0; width: 380px; min-width: 100%; max-width: 100%; overflow: auto; margin: 6px 0; }
-#turnCanvas { display: block; touch-action: pan-x pan-y; }
-button.bulk { min-width: 100px; }
+#turnScroll {
+  flex: 1 1 auto; min-height: 0; width: 380px; min-width: 100%; max-width: 100%; overflow: auto; margin: 6px 0;
+  display: flex; flex-direction: column; align-items: flex-start;
+}
+/* when every row fits, the rows sit at the bottom, just above the controls (pick 1 is the bottom
+   row); an auto margin, unlike justify-content, still lets a taller grid scroll to its top */
+#turnCanvas { display: block; flex: none; margin-top: auto; touch-action: pan-x pan-y; }
+/* control groups flow like words: as many per line as fit */
+.ctlwrap { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.ctlwrap .check { margin: 0; white-space: nowrap; }
+.ctlwrap .row { flex-wrap: wrap; } /* a group wraps within itself only on a screen too narrow for it */
+.muted { color: var(--muted); }
 
 /* canvas drawn under a transparent scroller (see ScrollView in app.js) */
 .scrollview { position: relative; overflow: hidden; }
@@ -202,6 +222,7 @@ button.bulk { min-width: 100px; }
   main { flex-direction: column; }
   #toolsPane { width: auto !important; overflow: visible; border-bottom: 1px solid var(--border); }
   #splitter, .coldiv { display: none; }
+  #toolRow { flex: 1 1 auto; }
   .toolcol { flex: 1 1 auto; width: auto !important; }
   .grip, #resetLayout { display: none; }
   .box h2 { cursor: default; touch-action: auto; }

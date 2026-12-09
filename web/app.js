@@ -28,9 +28,13 @@ const TABLET_HOLES = "ABCD"; // a tablet's four holes, clockwise on its front fa
 const TABLET_TILT_DEG = 21; // lean angle of each tablet's oval, off vertical
 const TABLET_FILL = 1.25; // how much of its own cell each oval occupies; >1 lets neighbors overlap
 const TURN_CELL_W = 18; // width of one tablet's F/B cell in the turning-sequence editor
-const TURN_LABEL_W = 84; // width of the row-number/delete/repeats area at the left of each block row
-const TURN_NUM_W = 26; // the row number's part of that area; the delete "x" is in the next TURN_DEL_W px
+const TURN_LABEL_W = 102; // width of the check/row-number/delete/repeats area at the left of each block row
+const TURN_CHECK_W = 18; // the "done" checkbox, at the far left of that area
+const TURN_NUM_W = 26; // the row number's part (after the checkbox); the delete "x" is in the next TURN_DEL_W px
 const TURN_DEL_W = 20;
+const TURN_DIM = 0.55; // brightness of turning cells that aren't highlighted, while anything is highlighted
+const TURN_DONE_FADE = 0.6; // how far checked-off (done) rows fade toward white
+const SWATCH_COLS_SPAN = 10; // palette swatches per row in tablet mode (see #tools.span in style.css)
 const TABLET_NUM_H = 18; // height of the tablet-number row above the threading grid's hole rows
 const TRACE_ROWS = 32;
 const FONT = "'Segoe UI', system-ui, sans-serif";
@@ -42,6 +46,40 @@ const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 function parseWhole(s) {
   return /^\s*-?\d+\s*$/.test(s) ? parseInt(s, 10) : NaN;
+}
+
+const rgbOf = (hex) => [1, 3, 5].map((k) => parseInt(hex.slice(k, k + 2), 16));
+const hexOf = (rgb) => "#" + rgb.map((v) => Math.round(v).toString(16).padStart(2, "0")).join("").toUpperCase();
+/** Darken a color (factor < 1 scales each channel toward black). */
+const shade = (hex, factor) => hexOf(rgbOf(hex).map((v) => v * factor));
+/** Wash a color out toward white by `amount` (0 = unchanged, 1 = white). */
+const fade = (hex, amount) => hexOf(rgbOf(hex).map((v) => v + (255 - v) * amount));
+
+/** A turning-sequence block with all its fields. Besides the pattern itself (pattern, repeats,
+ *  flips), each block carries the weaver's working marks, which never change the pattern: done (row
+ *  checked off), hl_row (whole row highlighted) and hl (one highlight flag per tablet). The mark
+ *  names match the .inkl file (and inkle.py). */
+function newTurnBlock(pattern, repeats = 1, flips = null) {
+  const n = pattern.length;
+  return { pattern: pattern.slice(), repeats, flips: flips ? flips.slice() : new Array(n).fill(false),
+           done: false, hl_row: false, hl: new Array(n).fill(false) };
+}
+
+const copyBlocks = (blocks) => blocks.map((b) => ({
+  ...newTurnBlock(b.pattern, b.repeats, b.flips), done: !!b.done, hl_row: !!b.hl_row,
+  hl: b.hl ? b.hl.slice() : new Array(b.pattern.length).fill(false),
+}));
+
+/** A saved block's working marks, or none for files saved before marks existed (v4 and older).
+ *  Marks never affect the pattern, so a malformed one is dropped rather than refusing the file. */
+function readTurnMarks(blk, n) {
+  const hl = blk.hl;
+  return {
+    done: typeof blk.done === "boolean" ? blk.done : false,
+    hl_row: typeof blk.hl_row === "boolean" ? blk.hl_row : false,
+    hl: Array.isArray(hl) && hl.length === n && hl.every((v) => typeof v === "boolean") ? hl.slice()
+      : new Array(n).fill(false),
+  };
 }
 
 // ---------- geometry (same as inkle.py) ----------
@@ -291,13 +329,14 @@ const S = {
   rotated: false,
   tabletColors: [], // per tablet: [A, B, C, D] hole colors, hex or null
   tabletSz: [], // per tablet: true = Z-threaded, false = S-threaded
-  // turning sequence: blocks of {pattern: "F"/"B"/"I" per tablet, repeats, flips: bool per tablet},
-  // run in order and then repeated -- lets different tablets reverse at different picks
+  // turning sequence: blocks (see newTurnBlock), run in order and then repeated -- lets different
+  // tablets reverse at different picks
   turnBlocks: [],
   activeTurnBlock: 0, // which block the bulk-edit buttons act on
   turnDragBlock: null,
   turnDragTarget: "B",
   turnShiftStroke: false, // whether the in-progress click/drag started as a flip
+  turnHlStroke: null, // highlight value being painted by the current drag, if any
   color: "#DC143C",
   presets: loadPresets(),
   undo: [], redo: [], // pattern snapshots; one entry per click/drag stroke or Generate
@@ -371,10 +410,6 @@ function refreshSwatch() {
 
 // ---------- undo / redo ----------
 
-const copyBlocks = (blocks) => blocks.map((b) => ({
-  pattern: b.pattern.slice(), repeats: b.repeats, flips: (b.flips || b.pattern.map(() => false)).slice(),
-}));
-
 function snapshot() {
   if (isTablet()) {
     return { mode: "tablet", tabletColors: S.tabletColors.map((c) => c.slice()), tabletSz: S.tabletSz.slice(),
@@ -411,7 +446,17 @@ function restore(state) {
   if (state.mode === "tablet") {
     S.tabletColors = state.tabletColors.map((c) => c.slice());
     S.tabletSz = state.tabletSz.slice();
-    S.turnBlocks = copyBlocks(state.turnBlocks);
+    const restored = copyBlocks(state.turnBlocks);
+    // checks and highlights aren't undoable: undoing a pattern edit keeps the rows checked off
+    // since. Only when the rows themselves changed (a block added or deleted) are the marks taken
+    // from the snapshot instead, since they no longer line up row for row.
+    if (restored.length === S.turnBlocks.length && state.tabletColors.length === S.tabletColors.length) {
+      restored.forEach((b, i) => {
+        const cur = S.turnBlocks[i];
+        Object.assign(b, { done: cur.done, hl_row: cur.hl_row, hl: cur.hl.slice() });
+      });
+    }
+    S.turnBlocks = restored;
     S.activeTurnBlock = Math.min(S.activeTurnBlock, S.turnBlocks.length - 1);
     $("count").value = S.tabletColors.length;
   } else {
@@ -830,6 +875,7 @@ function refresh() {
   drawGrid();
   redraw();
   if (isTablet()) drawTurnBlocks();
+  if (turnSpanning) arrangeTools(); // the tablet count may have changed, and with it the band's width
 }
 
 // ---------- turning sequence editor ----------
@@ -838,7 +884,7 @@ const turnCanvas = $("turnCanvas");
 
 /** Classic 4F/4B, one row per pick like a printed draft. */
 function defaultTurnBlocks(n) {
-  return [..."FFFFBBBB"].map((d) => ({ pattern: new Array(n).fill(d), repeats: 1, flips: new Array(n).fill(false) }));
+  return [..."FFFFBBBB"].map((d) => newTurnBlock(new Array(n).fill(d)));
 }
 
 /** Drawn bottom-up, the way drafts are read: the first block is the bottom row and later blocks
@@ -867,36 +913,71 @@ function drawTurnBlocks() {
     ctx.fillText(String(i + 1), TURN_LABEL_W + (i + 0.5) * TURN_CELL_W, blocks.length * CELL + CELL / 2);
   }
   const fills = { F: "#C9A227", B: "#5B6B8C", I: CANVAS_BG };
-  ctx.strokeStyle = LINE;
+  // while anything is highlighted, everything that isn't is darkened (but stays readable)
+  const anyDone = blocks.some((b) => b.done);
+  const hlNext = $("hlNext").checked;
+  // the boxed row: the first not yet checked off, i.e. where the weaver is. Shown once any row is
+  // checked, or always with "Highlight boxed row" on (then it's row 1 to start with).
+  const firstOpen = blocks.findIndex((b) => !b.done);
+  const nextUp = (anyDone || hlNext) && firstOpen >= 0 ? firstOpen : null;
+  const hlNextRow = hlNext ? nextUp : null; // highlighted as if every cell in it were
+  const anyHl = hlNextRow !== null || blocks.some((b) => b.hl_row || b.hl.some(Boolean));
+  const look = (color, bright, done) => {
+    if (done) color = fade(color, TURN_DONE_FADE);
+    return bright ? color : shade(color, TURN_DIM);
+  };
+  const xCheck = TURN_CHECK_W / 2, xNum = TURN_CHECK_W + TURN_NUM_W;
   ctx.lineWidth = 1;
   blocks.forEach((b, bi) => {
-    const y0 = (blocks.length - 1 - bi) * CELL;
-    ctx.fillStyle = bi === S.activeTurnBlock ? "#E7EEF8" : CANVAS_BG;
+    const y0 = (blocks.length - 1 - bi) * CELL, ym = y0 + CELL / 2;
+    const done = b.done;
+    const rowBright = !anyHl || b.hl_row || bi === hlNextRow;
+    ctx.fillStyle = look(bi === S.activeTurnBlock ? "#E7EEF8" : CANVAS_BG, rowBright, false);
     ctx.fillRect(0, y0, contentW, CELL);
-    ctx.font = "11px " + FONT; // row number, counting up from 1 at the bottom
-    ctx.fillStyle = "#6B6F76";
+    // done checkbox
+    ctx.fillStyle = done ? ACCENT : "#FFFFFF";
+    ctx.fillRect(xCheck - 6, ym - 6, 12, 12);
+    ctx.strokeStyle = done ? ACCENT : "#6B6F76";
+    ctx.strokeRect(xCheck - 5.5, ym - 5.5, 11, 11);
+    if (done) {
+      ctx.strokeStyle = "#FFFFFF";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(xCheck - 3.5, ym);
+      ctx.lineTo(xCheck - 1, ym + 3);
+      ctx.lineTo(xCheck + 4, ym - 3.5);
+      ctx.stroke();
+      ctx.lineWidth = 1;
+    }
+    const textFill = look("#1B1B1F", rowBright, done);
+    // row number, counting up from 1 at the bottom; bold when the whole row is highlighted
+    ctx.font = (b.hl_row ? "bold " : "") + "11px " + FONT;
+    ctx.fillStyle = b.hl_row ? textFill : look("#6B6F76", rowBright, done);
     ctx.textAlign = "right";
-    ctx.fillText(String(bi + 1), TURN_NUM_W - 4, y0 + CELL / 2);
+    ctx.fillText(String(bi + 1), xNum - 4, ym);
     ctx.textAlign = "center";
     ctx.font = "bold 13px " + FONT;
-    ctx.fillStyle = "#A33333";
-    ctx.fillText("×", TURN_NUM_W + TURN_DEL_W / 2, y0 + CELL / 2);
+    ctx.fillStyle = look("#A33333", rowBright, done);
+    ctx.fillText("×", xNum + TURN_DEL_W / 2, ym);
     ctx.font = "12px " + FONT;
-    ctx.fillStyle = "#1B1B1F";
-    ctx.fillText(b.repeats + "×", TURN_LABEL_W - 16, y0 + CELL / 2);
+    ctx.fillStyle = textFill;
+    ctx.fillText(b.repeats + "×", TURN_LABEL_W - 16, ym);
     const flips = b.flips || [];
     ctx.font = "bold 11px " + FONT;
     b.pattern.forEach((state, i) => {
       const x0 = TURN_LABEL_W + i * TURN_CELL_W;
-      ctx.fillStyle = fills[state];
+      const bright = rowBright || b.hl[i];
+      ctx.fillStyle = look(fills[state], bright, done);
       ctx.fillRect(x0 + 1, y0 + 2, TURN_CELL_W - 2, CELL - 4);
+      ctx.strokeStyle = look(LINE, bright, done);
       ctx.strokeRect(x0 + 1.5, y0 + 2.5, TURN_CELL_W - 3, CELL - 5);
       if (state !== "I") {
-        ctx.fillStyle = "#FFFFFF";
-        ctx.fillText(state, x0 + TURN_CELL_W / 2, y0 + CELL / 2);
+        const letter = done ? shade(fills[state], 0.75) : "#FFFFFF"; // white is unreadable once faded
+        ctx.fillStyle = look(letter, bright, false);
+        ctx.fillText(state, x0 + TURN_CELL_W / 2, ym);
       }
       if (flips[i]) { // flip marker: small triangle, top-right corner
-        ctx.fillStyle = "#E8699A";
+        ctx.fillStyle = look("#E8699A", bright, done);
         ctx.beginPath();
         ctx.moveTo(x0 + TURN_CELL_W - 7, y0 + 2);
         ctx.lineTo(x0 + TURN_CELL_W - 1, y0 + 2);
@@ -906,11 +987,21 @@ function drawTurnBlocks() {
       }
     });
   });
+  if (nextUp !== null) { // the first row not yet checked off: where the weaver is
+    const y0 = (blocks.length - 1 - nextUp) * CELL;
+    ctx.strokeStyle = ACCENT;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(2, y0 + 2, contentW - 4, CELL - 4);
+    ctx.lineWidth = 1;
+  }
 }
 
 function onTurn(pt, erase, press, shift) {
   if (!S.turnBlocks.length || !S.tabletColors.length) return;
-  if (press) S.strokeSaved = false;
+  if (press) {
+    S.strokeSaved = false;
+    S.turnHlStroke = null; // set below only if this press lands on a cell
+  }
   const { x, y } = pt, n = S.tabletColors.length;
   const row = Math.floor(y / CELL); // counted from the top; blocks are drawn bottom-up
   const nb = S.turnBlocks.length;
@@ -929,8 +1020,20 @@ function onTurn(pt, erase, press, shift) {
   }
   const tablet = Math.floor((x - TURN_LABEL_W) / TURN_CELL_W);
   if (tablet < 0 || tablet >= n) return;
-  S.activeTurnBlock = blockIdx;
   const block = S.turnBlocks[blockIdx];
+  if ($("hlCells").checked) {
+    // highlighting: paint (or with right-click / Eraser remove) highlights over any cells the drag
+    // crosses, in any row; the first cell decides whether this stroke adds or removes. A working
+    // mark, not a pattern change, so not undoable (like checking rows off) -- but it is saved.
+    if (press) S.turnHlStroke = erase ? false : !block.hl[tablet];
+    if (S.turnHlStroke !== null && block.hl[tablet] !== S.turnHlStroke) {
+      block.hl[tablet] = S.turnHlStroke;
+      S.dirty = true;
+      drawTurnBlocks();
+    }
+    return;
+  }
+  S.activeTurnBlock = blockIdx;
   if (press) S.turnShiftStroke = shift || $("flipMode").checked;
   if (S.turnShiftStroke) {
     // Shift+click (or Flip mode) toggles a flip; the whole stroke stays flip-only, so a pointer
@@ -960,7 +1063,20 @@ function onTurn(pt, erase, press, shift) {
 }
 
 function onTurnLabel(blockIdx, x, erase) {
-  if (x < TURN_NUM_W) return; // the row number itself does nothing
+  const b = S.turnBlocks[blockIdx];
+  if (x < TURN_CHECK_W) { // check the row off as woven (or un-check it)
+    b.done = !b.done;
+    S.dirty = true;
+    drawTurnBlocks();
+    return;
+  }
+  x -= TURN_CHECK_W;
+  if (x < TURN_NUM_W) { // the row number highlights the whole row
+    b.hl_row = !b.hl_row;
+    S.dirty = true;
+    drawTurnBlocks();
+    return;
+  }
   if (x < TURN_NUM_W + TURN_DEL_W) { // delete glyph
     if (S.turnBlocks.length > 1 && !erase) {
       checkpoint();
@@ -972,7 +1088,6 @@ function onTurnLabel(blockIdx, x, erase) {
     return;
   }
   checkpoint(); // repeat count: left-click +1, right-click -1
-  const b = S.turnBlocks[blockIdx];
   b.repeats = clamp(b.repeats + (erase ? -1 : 1), 1, 999);
   S.activeTurnBlock = blockIdx;
   drawTurnBlocks();
@@ -991,7 +1106,7 @@ function addTurnBlock() {
   pushUndo();
   S.dirty = true;
   for (let i = 0; i < count; i++) {
-    S.turnBlocks.push({ pattern: new Array(n).fill("F"), repeats: 1, flips: new Array(n).fill(false) });
+    S.turnBlocks.push(newTurnBlock(new Array(n).fill("F")));
   }
   S.activeTurnBlock = S.turnBlocks.length - 1;
   drawTurnBlocks();
@@ -1002,7 +1117,9 @@ function duplicateTurnBlock() {
   if (!S.turnBlocks.length) return;
   pushUndo();
   S.dirty = true;
-  S.turnBlocks.push(copyBlocks(S.turnBlocks.slice(-1))[0]);
+  // the pattern is copied, not the working marks: the copy hasn't been woven or highlighted
+  const src = S.turnBlocks[S.turnBlocks.length - 1];
+  S.turnBlocks.push(newTurnBlock(src.pattern, src.repeats, src.flips));
   S.activeTurnBlock = S.turnBlocks.length - 1;
   drawTurnBlocks();
   redraw();
@@ -1020,6 +1137,42 @@ function bulkTurnBlock(kind) {
   drawTurnBlocks();
   redraw();
 }
+
+function clearTurnHighlights() {
+  if (!S.turnBlocks.some((b) => b.hl_row || b.hl.some(Boolean))) return;
+  for (const b of S.turnBlocks) {
+    b.hl_row = false;
+    b.hl = b.hl.map(() => false);
+  }
+  S.dirty = true;
+  drawTurnBlocks();
+}
+
+/** Un-check every row. Asks first: checks record weaving progress and can't be undone. */
+function clearTurnChecks() {
+  if (!S.turnBlocks.some((b) => b.done)) return;
+  if (!confirm("Un-check every row of the turning sequence?\n\nThis can't be undone.")) return;
+  for (const b of S.turnBlocks) b.done = false;
+  S.dirty = true;
+  drawTurnBlocks();
+}
+
+const TURN_HELP = [
+  "Pick 1 is the bottom row; later rows stack above it.",
+  "Click a tablet's cell to toggle F/B (drag for a range). Right-click (or right-drag, or tick Eraser) sets " +
+  "idle: the card doesn't turn. Shift+click (or tick Flip mode) flips the card S/Z from that row on (pink corner).",
+  "Left of each row:\n" +
+  "  - the box checks the row off as woven; the first unchecked row is outlined in blue\n" +
+  "  - the row number highlights the whole row\n" +
+  "  - × deletes the row\n" +
+  "  - the count is how many picks the row repeats (click +1, right-click or Eraser −1)",
+  "Highlight cells: while it's on, click or drag to highlight cells instead of changing them (right-click " +
+  "or Eraser removes). While anything is highlighted, everything else is darkened.",
+  "Highlight boxed row: the row outlined in blue (the first one not checked off) is highlighted too, so it " +
+  "moves up as you check rows off.",
+  "Checks and highlights are saved with the pattern, but they aren't undone by Undo.",
+  "Click a tablet's number under the rows to trace it pick by pick.",
+].join("\n\n");
 
 // ---------- tablet trace ----------
 
@@ -1127,7 +1280,9 @@ const FILE_TYPES = [{ description: "Inkle pattern", accept: { "application/json"
 
 function patternJSON() {
   if (isTablet()) {
-    return JSON.stringify({ version: 4, mode: "tablet", tablet_colors: S.tabletColors, tablet_sz: S.tabletSz,
+    // v5 adds each block's working marks (done, hl_row, hl); older versions of the app ignore them,
+    // and files without them open with none
+    return JSON.stringify({ version: 5, mode: "tablet", tablet_colors: S.tabletColors, tablet_sz: S.tabletSz,
                             turn_blocks: S.turnBlocks }, null, 1);
   }
   const pickups = [...S.pickups].map(unkey).sort((p, q) => p[0] - q[0] || p[1] - q[1]);
@@ -1220,7 +1375,7 @@ function readTabletData(data) {
     if (!(Array.isArray(flips) && flips.length === n && flips.every((v) => typeof v === "boolean"))) {
       throw new Error("invalid turning block flips");
     }
-    return { pattern: pattern.slice(), repeats, flips: flips.slice() };
+    return { ...newTurnBlock(pattern, repeats, flips), ...readTurnMarks(blk, n) }; // no marks in v4 and older
   });
   return [colors, sz, blocks];
 }
@@ -1335,6 +1490,16 @@ function loadLayout() {
       for (const [k, v] of Object.entries(d[field])) if (TOOL_KEYS.includes(k) && valid(v)) layout[field][k] = v;
     }
   }
+  if (valid(d.turnSpanW)) layout.turnSpanW = d.turnSpanW; // tablet mode's tool-area width, if dragged
+  if (Array.isArray(d.spanCols) && d.spanCols.length <= 4) { // tablet mode: the user's columns
+    const seen = new Set();
+    const cols = d.spanCols.filter(Array.isArray).map((col) => col.filter((k) => {
+      const ok = typeof k === "string" && TOOL_KEYS.includes(k) && k !== "turn" && !seen.has(k);
+      seen.add(k);
+      return ok;
+    })).filter((col) => col.length);
+    if (cols.length) layout.spanCols = cols;
+  }
   return layout;
 }
 
@@ -1360,11 +1525,22 @@ const colDividers = () => [...document.querySelectorAll(".coldiv")];
 function arrangeTools(force = false) {
   if (resizingBox) return;
   const pane = $("toolsPane"), cols = toolCols();
+  const span = isTablet() && !narrow.matches;
+  if (span !== turnSpanning) {
+    turnSpanning = span;
+    force = true;
+    $("tools").classList.toggle("span", span);
+    if (span) $("tools").appendChild($("turnBox")); // under the columns (#toolRow)
+  }
   for (const k of TOOL_KEYS) applyBoxSize(k);
-  const keys = L.order.filter((k) => !$(BOX_ID[k]).hidden);
-  let columns;
+  let keys = L.order.filter((k) => !$(BOX_ID[k]).hidden);
+  let columns, paneW = 0;
+  if (span) keys = keys.filter((k) => k !== "turn");
   if (narrow.matches) {
     columns = [keys]; // stacked above the preview; the page scrolls
+  } else if (span) {
+    paneW = spanPaneWidth();
+    columns = spanColumns(keys, paneW - 2 * TOOL_GAP);
   } else {
     const avail = pane.clientHeight - 2 * TOOL_GAP + TOOL_GAP;
     const h = Object.fromEntries(keys.map((k) => [k, $(BOX_ID[k]).offsetHeight + TOOL_GAP]));
@@ -1381,7 +1557,101 @@ function arrangeTools(force = false) {
     columns.forEach((col, i) => { for (const k of col) cols[i].appendChild($(BOX_ID[k])); });
   }
   sizeToolColumns();
+  // tablet mode: the tool area is as wide as the user dragged it, or else everything the band
+  // preview doesn't need -- but never narrower than its columns (they re-flow to fit it first)
+  pane.style.width = span ? Math.max(paneW, columnsWidth(columns) + 2 * TOOL_GAP) + "px" : "";
+  // the full-width turning box keeps its controls and at least 4 rows of grid; in a shorter window
+  // the tool area scrolls instead of squeezing the grid away
+  const tb = $("turnBox");
+  tb.style.minHeight = span ? tb.offsetHeight - $("turnScroll").offsetHeight + 4 * CELL + 16 + "px" : "";
   anchorTurnScroll(); // moving or resizing boxes can reset the grid's scroll position
+}
+
+// ---------- tablet mode: full-width turning box, freely arranged boxes above it (same as inkle.py) ----------
+
+let turnSpanning = false; // whether the turning box is currently laid out full-width
+const COL_DIV_W = 11; // a column divider's width (13 px less its -1 px margins, in style.css)
+const TOOL_COLS_MAX = 4; // up to 3 columns normally, 4 above the full-width turning box
+
+/** Width a box gives its column on its own (see columnWidth). */
+const boxWidth = (k) => Math.max(minBoxWidth(k), L.widths[k] || naturalBoxWidth(k));
+const columnsWidth = (columns) =>
+  columns.reduce((s, col) => s + Math.max(...col.map(boxWidth)), 0) + Math.max(0, columns.length - 1) * COL_DIV_W;
+
+/** Width the tablet band preview needs to show every tablet without scrolling. */
+function tabletPreviewWidth() {
+  const n = S.tabletColors.length;
+  return n ? PAD + LABEL_W + n * zoomLevel() * 2 + PAD + 24 : 360;
+}
+
+/** Width of the tool area in tablet mode: what the user dragged the divider to, or else everything
+ *  the band preview doesn't need; leaving the preview at least the room the CSS max-width does. */
+function spanPaneWidth() {
+  const room = document.querySelector("main").clientWidth - $("splitter").offsetWidth;
+  const want = L.turnSpanW || room - tabletPreviewWidth();
+  return clamp(want, TURN_MIN_W + 2 * TOOL_GAP, room - 120);
+}
+
+/** Split boxes (in order) into columns so the tallest is as short as possible within availW;
+ *  ties go to fewer columns; if none fits, the narrowest (ties to the shortest). */
+function flowColumnsShortest(heights, widths, availW, maxCols = TOOL_COLS_MAX) {
+  const n = heights.length;
+  if (!n) return [];
+  let best = null, fallback = null;
+  const splits = (k, start) => { // every way to cut [start, n) into k contiguous columns
+    if (k === 1) return [[Array.from({ length: n - start }, (_, i) => start + i)]];
+    const out = [];
+    for (let end = start + 1; end <= n - k + 1; end++) {
+      const first = Array.from({ length: end - start }, (_, i) => start + i);
+      for (const rest of splits(k - 1, end)) out.push([first, ...rest]);
+    }
+    return out;
+  };
+  for (let k = 1; k <= Math.min(maxCols, n); k++) {
+    for (const cols of splits(k, 0)) {
+      const tallest = Math.max(...cols.map((c) => c.reduce((s, i) => s + heights[i], 0)));
+      const width = cols.reduce((s, c) => s + Math.max(...c.map((i) => widths[i])), 0) + (k - 1) * COL_DIV_W;
+      if (width <= availW && (!best || tallest < best[0])) best = [tallest, cols];
+      if (!fallback || width < fallback[0] || (width === fallback[0] && tallest < fallback[1])) {
+        fallback = [width, tallest, cols];
+      }
+    }
+  }
+  return best ? best[1] : fallback[2];
+}
+
+/** Columns for the boxes above the turning box: the user's own arrangement (L.spanCols, made by
+ *  dragging boxes) when it fits the width; when it doesn't -- or there isn't one -- the shortest
+ *  arrangement that fits, keeping the boxes in the user's order (stacking them into fewer columns
+ *  as the area gets narrower). */
+function spanColumns(keys, availW) {
+  let order = keys;
+  if (L.spanCols) {
+    const cols = L.spanCols.map((col) => col.filter((k) => keys.includes(k))).filter((col) => col.length);
+    const missing = keys.filter((k) => !cols.some((col) => col.includes(k))); // boxes it doesn't place
+    if (missing.length && cols.length < TOOL_COLS_MAX) cols.push(missing);
+    else if (missing.length) cols[cols.length - 1].push(...missing);
+    if (columnsWidth(cols) <= availW) return cols;
+    order = cols.flat();
+  }
+  const h = order.map((k) => $(BOX_ID[k]).offsetHeight + TOOL_GAP);
+  return flowColumnsShortest(h, order.map(boxWidth), availW).map((c) => c.map((i) => order[i]));
+}
+
+/** Move a box above the turning box: before/after another box, or into a new column at the right
+ *  ("__new__"). Starts from the arrangement on screen and saves the result as the user's own. */
+function spanDrop(key, [targetKey, before]) {
+  const cols = (toolColumns || []).map((col) => col.filter((k) => k !== key)).filter((col) => col.length);
+  if (targetKey === "__new__") {
+    cols.push([key]);
+  } else {
+    const col = cols.find((c) => c.includes(targetKey));
+    if (!col) return;
+    col.splice(col.indexOf(targetKey) + (before ? 0 : 1), 0, key);
+  }
+  L.spanCols = cols.slice(0, TOOL_COLS_MAX - 1).concat([cols.slice(TOOL_COLS_MAX - 1).flat()]).filter((c) => c.length);
+  saveLayout();
+  arrangeTools(true);
 }
 
 /** Natural width of a box: what its contents need (help text re-wraps, so doesn't count). */
@@ -1416,7 +1686,8 @@ function sizeToolColumns() {
  *  Other boxes never get shorter than their contents (the height is a minimum); the turning-
  *  sequence box can, down to its controls plus a couple of rows, since its grid scrolls. */
 function applyBoxSize(key) {
-  const b = $(BOX_ID[key]), h = narrow.matches ? null : L.heights[key];
+  const b = $(BOX_ID[key]);
+  const h = narrow.matches || (key === "turn" && turnSpanning) ? null : L.heights[key]; // full-width: fills the rest
   if (key !== "turn") {
     b.style.minHeight = h ? h + "px" : "";
     return;
@@ -1454,7 +1725,8 @@ function bindBoxDrag(key) {
   const b = $(BOX_ID[key]), title = b.querySelector("h2");
   let d = null;
   title.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || narrow.matches) return;
+    // the full-width turning box always fills the space under the others: it isn't moved
+    if (e.button !== 0 || narrow.matches || (key === "turn" && turnSpanning)) return;
     e.preventDefault();
     try { title.setPointerCapture(e.pointerId); } catch (_) { /* synthetic events */ }
     d = { x: e.clientX, y: e.clientY, moved: false, target: null };
@@ -1472,7 +1744,9 @@ function bindBoxDrag(key) {
     d = null;
     b.classList.remove("dragging");
     $("dropMark").hidden = true;
-    if (moved && target && target[0] !== key) {
+    if (moved && target && target[0] !== key && turnSpanning) {
+      spanDrop(key, target); // tablet mode: arranged freely in columns above the turning box
+    } else if (moved && target && target[0] !== key) {
       const order = L.order.filter((k) => k !== key);
       order.splice(order.indexOf(target[0]) + (target[1] ? 0 : 1), 0, key);
       L.order = order;
@@ -1488,6 +1762,11 @@ function bindBoxDrag(key) {
  *  it whose middle is below the pointer (else after its last box). */
 function boxDropTarget(x, y) {
   const cols = toolCols();
+  // tablet mode: past the right edge of the last column means a new column there
+  const n = (toolColumns || []).length;
+  if (turnSpanning && n && n < TOOL_COLS_MAX && x > cols[n - 1].getBoundingClientRect().right + 8) {
+    return ["__new__", null];
+  }
   let best = null;
   (toolColumns || []).forEach((col, i) => {
     if (!col.length) return;
@@ -1506,6 +1785,17 @@ function boxDropTarget(x, y) {
 function showDropMark(target) {
   const m = $("dropMark");
   if (!target) { m.hidden = true; return; }
+  m.classList.toggle("upright", target[0] === "__new__");
+  if (target[0] === "__new__") { // a new column, right of the last: an upright line where it will start
+    const r = toolCols()[toolColumns.length - 1].getBoundingClientRect();
+    m.style.left = r.right + 4 + "px";
+    m.style.top = r.top + "px";
+    m.style.width = "";
+    m.style.height = r.height + "px";
+    m.hidden = false;
+    return;
+  }
+  m.style.height = "";
   const r = $(BOX_ID[target[0]]).getBoundingClientRect();
   m.style.left = r.left + "px";
   m.style.width = r.width + "px";
@@ -1554,18 +1844,35 @@ function bindGrip(key) {
 
 /** Drag a divider to set the width of the column on its left; double-click it to reset that
  *  column. (The divider beside the preview does the same for the last column.) */
-function bindColumnDivider(div, colIndex) {
+function bindColumnDivider(div, colIndex, isSplitter = false) {
   let r = null;
+  // tablet mode: the divider beside the preview sets the whole tool area's width instead, and stays
+  // where it's dropped -- the boxes above the turning box re-flow to fit, live, as it moves
+  const spanSplit = () => isSplitter && turnSpanning;
+  const setSpanWidth = (w) => {
+    L.turnSpanW = Math.round(w);
+    arrangeTools();
+  };
   div.addEventListener("pointerdown", (e) => {
     const c = colIndex();
-    if (e.button !== 0 || c < 0 || c >= (toolColumns || []).length) return;
+    if (e.button !== 0 || (!spanSplit() && (c < 0 || c >= (toolColumns || []).length))) return;
     e.preventDefault();
     try { div.setPointerCapture(e.pointerId); } catch (_) { /* synthetic events */ }
+    if (spanSplit()) {
+      r = { x: e.clientX, span: true, w: $("toolsPane").offsetWidth, moved: false };
+      return;
+    }
     r = { x: e.clientX, c, w: columnWidth(c) };
     resizingBox = true;
   });
   div.addEventListener("pointermove", (e) => {
-    if (r) setColumnWidth(r.c, r.w + e.clientX - r.x);
+    if (!r) return;
+    if (r.span) {
+      if (e.clientX !== r.x) r.moved = true; // a click without a drag keeps the automatic width
+      if (r.moved) setSpanWidth(r.w + e.clientX - r.x);
+    } else {
+      setColumnWidth(r.c, r.w + e.clientX - r.x);
+    }
   });
   const end = () => {
     if (!r) return;
@@ -1577,6 +1884,12 @@ function bindColumnDivider(div, colIndex) {
   div.addEventListener("pointerup", end);
   div.addEventListener("pointercancel", end);
   div.addEventListener("dblclick", () => {
+    if (spanSplit()) { // back to the automatic width: everything the band preview doesn't need
+      delete L.turnSpanW;
+      saveLayout();
+      arrangeTools();
+      return;
+    }
     const c = colIndex();
     if (c < 0) return;
     for (const k of toolColumns[c] || []) delete L.widths[k];
@@ -1584,10 +1897,18 @@ function bindColumnDivider(div, colIndex) {
     arrangeTools();
   });
   div.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    const step = e.key === "ArrowLeft" ? -16 : 16;
+    if (spanSplit()) {
+      e.preventDefault();
+      setSpanWidth($("toolsPane").offsetWidth + step);
+      saveLayout();
+      return;
+    }
     const c = colIndex();
-    if ((e.key !== "ArrowLeft" && e.key !== "ArrowRight") || c < 0 || c >= (toolColumns || []).length) return;
+    if (c < 0 || c >= (toolColumns || []).length) return;
     e.preventDefault();
-    setColumnWidth(c, columnWidth(c) + (e.key === "ArrowLeft" ? -16 : 16));
+    setColumnWidth(c, columnWidth(c) + step);
     saveLayout();
     arrangeTools();
   });
@@ -1611,21 +1932,25 @@ function turnScrollToBottom() {
 
 function init() {
   // tool boxes: column stacks to flow them into, a drop marker, and per-box drag and resize handles
-  const tools = $("tools"), first = tools.firstChild;
-  for (let i = 0; i < 3; i++) {
+  // (up to 3 columns normally; a 4th only in the row above tablet mode's turning box)
+  const tools = $("tools"), row = document.createElement("div");
+  row.id = "toolRow";
+  tools.insertBefore(row, tools.firstChild);
+  for (let i = 0; i < TOOL_COLS_MAX; i++) {
     const col = document.createElement("div");
     col.className = "toolcol";
-    tools.insertBefore(col, first);
-    if (i < 2) {
+    row.appendChild(col);
+    if (i < TOOL_COLS_MAX - 1) {
       const div = document.createElement("div");
       div.className = "coldiv";
       div.title = "Drag to resize the column; double-click to reset it";
-      tools.insertBefore(div, first);
+      row.appendChild(div);
       bindColumnDivider(div, () => i);
     }
   }
-  // the divider beside the preview is the right edge of the last tool column
-  bindColumnDivider($("splitter"), () => (toolColumns || []).length - 1);
+  // the divider beside the preview is the right edge of the last tool column (in tablet mode, of
+  // the whole tool area)
+  bindColumnDivider($("splitter"), () => (toolColumns || []).length - 1, true);
   const mark = document.createElement("div");
   mark.id = "dropMark";
   mark.hidden = true;
@@ -1665,7 +1990,10 @@ function init() {
   }
   $("generateBtn").addEventListener("click", generate);
   onEnter("count", generate);
-  $("zoom").addEventListener("input", redraw);
+  $("zoom").addEventListener("input", () => {
+    redraw();
+    if (turnSpanning) arrangeTools(); // the band's width changed, so the tool area's does
+  });
   $("zoomOut").addEventListener("click", () => zoomBy(-1));
   $("zoomIn").addEventListener("click", () => zoomBy(1));
   $("rotate").addEventListener("change", () => {
@@ -1699,6 +2027,10 @@ function init() {
   $("bulkB").addEventListener("click", () => bulkTurnBlock("b"));
   $("bulkEvens").addEventListener("click", () => bulkTurnBlock("evens"));
   $("bulkOdds").addEventListener("click", () => bulkTurnBlock("odds"));
+  $("clearHl").addEventListener("click", clearTurnHighlights);
+  $("clearChecks").addEventListener("click", clearTurnChecks);
+  $("hlNext").addEventListener("change", drawTurnBlocks);
+  $("turnHelp").addEventListener("click", () => alert(TURN_HELP));
   $("traceGo").addEventListener("click", openTraceFromEntry);
   onEnter("traceNum", openTraceFromEntry);
   $("traceClose").addEventListener("click", () => traceDlg.close());
@@ -1773,6 +2105,7 @@ function init() {
 
   // a reload can restore form state; start from the inkle defaults the state above describes
   document.querySelector('input[name="weave"][value="inkle"]').checked = true;
+  for (const id of ["hlCells", "hlNext", "flipMode", "eraser"]) $(id).checked = false;
   setColor(S.color);
   updateUndoButtons();
   onWeaveTypeChange(false);
